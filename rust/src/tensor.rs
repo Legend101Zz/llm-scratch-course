@@ -472,6 +472,81 @@ impl<T: Scalar> Tensor<T> {
         self.zip_with(other, |a, b| a / b)
     }
 
+    /// In-place elementwise addition: `self += other`.
+    ///
+    /// Saves the allocation that `add` would pay for its return tensor. The
+    /// lesson's `accumulate` calls this once per contribution from the second
+    /// consumer on, so a diamond with `k` consumers does `k - 1` allocations
+    /// rather than `k - 1` allocations PLUS one per `add` (i.e. one per add).
+    ///
+    /// **Coercion to unique ownership.** The internal buffer is `Rc<Vec<T>>`,
+    /// so we can only mutate when no other view shares it. `Rc::get_mut` is
+    /// the test: it returns `Some` iff the refcount is exactly 1. When the
+    /// buffer is shared — typically the first call, because the previous
+    /// tensor in the slot might have been cloned from a broadcast — we copy
+    /// the data into a fresh `Vec` (one allocation, same cost as `add`) and
+    /// then mutate. From the second call onward, the slot's tensor is
+    /// uniquely owned, and subsequent calls do zero allocations.
+    ///
+    /// Shapes must match exactly. No broadcasting — the inputs have the same
+    /// shape by construction in `accumulate`.
+    pub fn add_assign(&mut self, other: &Self) -> Result<(), ShapeError> {
+        if self.shape != other.shape {
+            return Err(ShapeError::SizeMismatch);
+        }
+
+        // If our buffer is shared with another view, copy to gain unique
+        // ownership. This is a one-time cost per slot.
+        if Rc::get_mut(&mut self.data).is_none() {
+            // (*self.data).clone() reads the data through the Rc.
+            self.data = Rc::new((*self.data).clone());
+        }
+
+        // We are now uniquely owned. Take the data out of the Rc so we can
+        // mutate it AND read `self.phys_index` / `other.get` without the
+        // borrow-checker complaining about overlapping borrows of `self`.
+        let mut data: Vec<T> = Rc::try_unwrap(self.data.clone())
+            .ok()
+            .unwrap_or_else(|| (*self.data).clone());
+
+        let numel = self.numel();
+        for i in 0..numel {
+            let idx = unravel_index(i, &self.shape);
+            let flat = self.phys_index(&idx);
+            data[flat] = data[flat] + other.get(&idx);
+        }
+
+        self.data = Rc::new(data);
+        Ok(())
+    }
+
+    /// In-place elementwise multiplication: `self *= other`.
+    ///
+    /// Same ownership story as `add_assign`. The autograd path uses it
+    /// wherever the standard `mul` would allocate a fresh tensor that
+    /// immediately gets accumulated into a destination.
+    pub fn mul_assign(&mut self, other: &Self) -> Result<(), ShapeError> {
+        if self.shape != other.shape {
+            return Err(ShapeError::SizeMismatch);
+        }
+
+        if Rc::get_mut(&mut self.data).is_none() {
+            self.data = Rc::new((*self.data).clone());
+        }
+
+        let mut data: Vec<T> = (*self.data).clone();
+
+        let numel = self.numel();
+        for i in 0..numel {
+            let idx = unravel_index(i, &self.shape);
+            let flat = self.phys_index(&idx);
+            data[flat] = data[flat] * other.get(&idx);
+        }
+
+        self.data = Rc::new(data);
+        Ok(())
+    }
+
     /// Negate every element. Single operand → no shape can fail.
     pub fn neg(&self) -> Self {
         self.map(|x| -x)
@@ -559,6 +634,116 @@ impl<T: Scalar> Tensor<T> {
 
         let out_strides = contiguous_strides(&out_shape);
 
+        Ok(Self {
+            data: Rc::new(buffer),
+            shape: out_shape,
+            strides: out_strides,
+            offset: 0,
+        })
+    }
+
+    /// Reduce along several axes at once, summing over every combination of
+    /// reduced axis values.
+    ///
+    /// Equivalent to chaining `sum_axis` calls, one per axis, but **single-pass**.
+    /// For an `n`-axis reduction (the typical broadcast backward case:
+    /// reduce axes [0, 1, ..., n-1] down to a single target shape), the
+    /// difference is `n` passes vs 1 — `n×` the bandwidth, `n×` the allocations.
+    ///
+    /// `axes` may repeat; duplicates are silently deduped. `keepdim` follows
+    /// the same rule as `sum_axis`: reduced axes either keep a size-1 axis
+    /// (so the result broadcasts back) or vanish from the shape.
+    ///
+    /// Returns `Err(OutOfBounds)` for any axis ≥ rank, `Err(InvalidPermutation)`
+    /// after dedup if the input was empty.
+    pub fn sum_axes(&self, axes: &[usize], keepdim: bool) -> Result<Self, ShapeError> {
+        let rank = self.shape.len();
+
+        // Validate and dedupe-sort the reduced axes.
+        for &ax in axes {
+            if ax >= rank {
+                return Err(ShapeError::OutOfBounds);
+            }
+        }
+        let mut reduced: Vec<usize> = axes.to_vec();
+        reduced.sort();
+        reduced.dedup();
+        if reduced.is_empty() && !axes.is_empty() {
+            // Caller passed axes but every axis collapsed after dedupe. Treat
+            // as InvalidPermutation to differentiate from "no axes at all".
+            return Err(ShapeError::InvalidPermutation);
+        }
+
+        // Output shape: replace each reduced axis with a size-1 if keepdim,
+        // otherwise drop it from the shape.
+        let mut out_shape: Vec<usize> = Vec::with_capacity(rank);
+        for (i, &dim) in self.shape.iter().enumerate() {
+            if reduced.contains(&i) {
+                if keepdim {
+                    out_shape.push(1);
+                }
+            } else {
+                out_shape.push(dim);
+            }
+        }
+
+        let n_combos: usize = reduced.iter().map(|&ax| self.shape[ax]).product();
+        let out_numel: usize = out_shape.iter().product();
+        let mut buffer: Vec<T> = Vec::with_capacity(out_numel);
+
+        // Map each input axis to where its value lives in `out_idx`, or
+        // `None` if the axis is reduced (the value comes from the combo
+        // counter instead). The mapping depends on `keepdim`:
+        //   keepdim = true  → output axis i is at out_idx position i (the
+        //                      reduced axis is at position i too, but with
+        //                      size 1 in out_shape so its value is always 0).
+        //   keepdim = false → the output dropped the reduced axes, so the
+        //                      j-th kept input axis maps to out_idx[j].
+        //
+        // Without this map, the natural "out_pos increments per kept
+        // axis" approach silently reads from out_idx[0] for the first
+        // kept axis under keepdim=true, which is the reduced slot —
+        // always 0, and so every kept value contributes the same as the
+        // kept axis 0. The Day 11 broadcast test caught this; see the
+        // evidence in `day11_speedup_table.md`.
+        let mut input_to_out: Vec<Option<usize>> = vec![None; rank];
+        let mut kept_count = 0;
+        for (i, slot) in input_to_out.iter_mut().enumerate() {
+            if !reduced.contains(&i) {
+                let out_pos = if keepdim { i } else { kept_count };
+                *slot = Some(out_pos);
+                kept_count += 1;
+            }
+        }
+
+        // For each output position, sum over all reduced-axis combinations.
+        for out_lin in 0..out_numel {
+            let out_idx = unravel_index(out_lin, &out_shape);
+            let mut acc = T::ZERO;
+
+            for combo in 0..n_combos {
+                let mut in_idx: Vec<usize> = Vec::with_capacity(rank);
+                let mut c = combo;
+
+                for (i, out_pos_opt) in input_to_out.iter().enumerate() {
+                    match out_pos_opt {
+                        Some(out_pos) => in_idx.push(out_idx[*out_pos]),
+                        None => {
+                            let size = self.shape[i];
+                            let v = c % size;
+                            c /= size;
+                            in_idx.push(v);
+                        }
+                    }
+                }
+
+                acc = acc + self.get(&in_idx);
+            }
+
+            buffer.push(acc);
+        }
+
+        let out_strides = contiguous_strides(&out_shape);
         Ok(Self {
             data: Rc::new(buffer),
             shape: out_shape,

@@ -11,3 +11,7 @@ criterion = "0.5"
 [[bench]]
 name = "matmul"
 harness = false
+
+[[bench]]
+name = "inplace"
+harness = false
