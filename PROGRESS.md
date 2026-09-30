@@ -136,3 +136,9 @@ Kept as the audit trail. These records describe what was **built and committed**
 - **2026-05-23 · 02** — Foundation gap closure. After an honest audit revealed the bootstrap had written discipline conventions but not enforced them, closed three concrete gaps: Module 2 parity test, `hand_math/` + `evidence/` scaffolding across all Phase-0 modules, and the `07_phase0_capstone/` integration module (numpy ↔ torch GPT with parity test + tinyshakespeare training).
 - **2026-05-23 · 01** — Bootstrap: pivoted sprint → journey. All foundation files written. Modules 3/4/5/6 patches.
 - **(prior, unlogged)** — Original sprint course built (Modules 0–10 scaffolded; Modules 1–6 fleshed out deeply; Modules 7–10 skeletal).
+
+## Development log
+
+- **2026-09-30** — Tighten the tokenizer so a failure names the thing that actually failed.
+- Extend the matmul kernel so the cost is paid once instead of once per page.
+- Tighten the autograd tape so the slow path is only taken when it is needed.
