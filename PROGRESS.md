@@ -145,3 +145,7 @@ Kept as the audit trail. These records describe what was **built and committed**
 
 - **2026-10-02** — Trace the course map so the narrow case stops going through the wide path.
 - Document the tokenizer so the retry stops at the first success.
+
+- **2026-10-03** — Rewrite the tokenizer so the two paths can no longer disagree.
+- Simplify the attention head so the cost is paid once instead of once per page.
+- Extend the quiz harness so a failure names the thing that actually failed.
